@@ -9,6 +9,16 @@
       async session() { const { data } = await sb.auth.getSession(); if (!data.session) return null; return { role: ok(await sb.rpc("claim_staff")), email: data.session.user.email }; },
       async login(email, password) { ok(await sb.auth.signInWithPassword({ email, password })); },
       logout: () => sb.auth.signOut(),
+      async resetMail(email) { ok(await sb.auth.resetPasswordForEmail(email)); },
+      // The panel has no web address, so the link in the email cannot come back to it: the link is pasted here instead.
+      async resetCode(email, text) {
+        text = text.trim(); let t = text; for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(t); i++) try { t = decodeURIComponent(t); } catch (e) { break; } // mail filters wrap links
+        const hash = t.match(/[?&]token(?:_hash)?=([\w.-]+)/)?.[1]; if (!hash && !/^\d{6,10}$/.test(text)) throw Error("bad_link");
+        ok(await sb.auth.verifyOtp(hash ? { token_hash: hash, type: "recovery" } : { email, token: text, type: "recovery" }));
+      },
+      async setPassword(password) { ok(await sb.auth.updateUser({ password })); return !(await sb.auth.signOut({ scope: "others" }).catch(error => ({ error }))).error; },
+      async dayCash(day) { return ok(await sb.rpc("day_cash", { day })); },
+      async closeDay(day, counted, note) { return ok(await sb.rpc("close_day", { day, counted, note })); },
       async list(t) {
         if (t === "orders") return ok(await sb.from("orders").select("*,order_items(*)").order("created_at", { ascending: false }).limit(1000));
         if (t === "promotions") return ok(await sb.from(t).select("*,promotion_products(product_id)")).map(({ promotion_products: l, ...p }) => ({ ...p, products: l.map(x => x.product_id) }));
@@ -16,10 +26,26 @@
       },
       async insert(t, row) { return ok(await sb.from(t).insert(row).select())[0]; },
       async update(t, id, row) { const d = ok(await sb.from(t).update(row).eq(KEYS[t], id).select()); if (!d.length) throw Error("not_allowed"); return d[0]; },
+      // All or nothing: one statement, so a refused order leaves the others where they were
+      async updateMany(ids, row) { const d = ok(await sb.from("orders").update(row).in("id", ids).select("id")); if (d.length !== ids.length) throw Error("not_allowed"); },
       async remove(t, id) { const d = ok(await sb.from(t).delete().eq(KEYS[t], id).select()); if (!d.length) throw Error("not_allowed"); },
       async saveTiers(product, audience, tiers) { ok(await sb.rpc("save_tiers", { product, audience, tiers })); },
       async savePromotion(promo) { return ok(await sb.rpc("save_promotion", { promo })); },
       async quote(items, customer, all) { return ok(await sb.rpc("preview_quote", { items, customer: customer || null, all_promos: !!all })); },
+      async salesReport(from_day, to_day) { return ok(await sb.rpc("sales_report", { from_day, to_day })); },
+      async contacts(q) { return ok(await sb.rpc("contact_list", { q })); },
+      async contactOrders(phone) { return ok(await sb.rpc("contact_orders", { phone })); },
+      async saveContact(row) { ok(await sb.from("contacts").upsert(row)); },
+      // The server gives at most 1000 rows at a time. Every table is read to its end and counted: a file with a part missing is worse than none
+      async backup() {
+        const T = { areas: "id", products: "id", price_tiers: "id", promotions: "id", promotion_products: "promotion_id,product_id", customers: "id", customer_prices: "id", settings: "id", orders: "id", order_items: "id", day_closings: "day", contacts: "phone", staff: "user_id" }, out = {};
+        for (const [t, keys] of Object.entries(T)) {
+          const l = out[t] = []; let total;
+          do { let r = sb.from(t).select("*", { count: "exact" }); for (const k of keys.split(",")) r = r.order(k); r = await r.range(l.length, l.length + 999); if (r.error) throw r.error; total = r.count; if (!r.data.length) break; l.push(...r.data); } while (l.length < total);
+          if (l.length !== total) throw Error("backup_incomplete");
+        }
+        return out;
+      },
       async delivered(id, cash) { ok(await sb.rpc("driver_delivered", { order_id: id, cash_received: cash })); },
       async upload(file) {
         const ext = { "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png" }[file.type]; if (!ext) throw Error("bad_image");
@@ -79,39 +105,75 @@
   }
   window.demoQuote = demoQuote;
 
-  function demo() {
+  function demo(driver, small) {
     const now = Date.now(), at = h => new Date(now - h * 36e5).toISOString();
     const P = [["balls", "كرات تمريتي – سمسم بالطحينة"], ["special", "تمريتي سبيشل"], ["brown", "معمولستا – معمول القمح الأسمر بالتمر"], ["white", "معمولستا – معمول القمح الأبيض بالتمر"]];
     const D = {
-      products: P.map(([id, name], i) => ({ id, name, description: "", tags: [], img: `img/${id}.webp`, unit_price: 30, pack_size: 12, available: true, active: true, sort: i + 1 })),
+      products: P.map(([id, name], i) => ({ id, name, description: "", tags: [], img: `img/${id}.webp`, unit_price: 30, pack_size: 12, available: true, active: true, stock: id === "white" ? 9 : null, sort: i + 1 })),
       price_tiers: [], customer_prices: [], promotions: [],
       areas: [{ id: 1, name: "طمرة", fee: null, delivery_days: [], active: true, sort: 1 }, { id: 2, name: "كابول", fee: 25, delivery_days: [], active: true, sort: 2 }],
-      customers: [{ id: "c1", business_name: "محل تجريبي أ", contact_name: "", phone: "0500000001", area_id: 2, address: "", status: "approved", created_at: at(90) }, { id: "c2", business_name: "محل تجريبي ب", contact_name: "", phone: "0500000002", area_id: 1, address: "", status: "pending", created_at: at(2) }],
-      settings: [{ id: true, notice_on: false, notice_text: "بسبب الإقبال الكبير، قد يستغرق وصول طلبك وقتا أطول من المعتاد. شكرا لصبركم.", accepting_orders: true, free_delivery_from: null, whatsapp: "972525243100", orders_email: "", prices_include_vat: true }],
-      orders: []
+      customers: [{ id: "c1", business_name: "محل تجريبي أ", contact_name: "", phone: "0500000020", area_id: 2, address: "", status: "approved", created_at: at(90) }, { id: "c2", business_name: "محل تجريبي ب", contact_name: "", phone: "0500000002", area_id: 1, address: "", status: "pending", created_at: at(2) }],
+      settings: [{ id: true, notice_on: false, notice_text: "بسبب الإقبال الكبير، قد يستغرق وصول طلبك وقتا أطول من المعتاد. شكرا لصبركم.", accepting_orders: true, free_delivery_from: null, whatsapp: "972525243100", orders_email: "", prices_include_vat: true, supply_days: 7, preparing_stage: false, guest_orders_per_hour: 40 }],
+      orders: [], day_closings: [], contacts: [{ phone: "0500000004", note: "يفضل التوصيل مساء", blocked: false }]
     };
-    const add = (id, name, cust, f, area, pay, paid, status, h, lines) => {
+    // The parts of private.order_rules() that the demo needs: history, confirmation, supply day
+    const dayAt = t => new Date(t).toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" }), log = (o, s, t = at(0)) => o.log.push({ s, at: t });
+    const released = o => o.payment_method === "online" ? o.payment_status === "paid" : o.payment_method !== "whatsapp" || !!o.confirmed_at;
+    const move = (o, r) => {
+      if (r.status && !["new", "cancelled"].includes(r.status) && !released(o)) throw Error(o.payment_method === "online" ? "not_paid" : "not_confirmed");
+      if (r.confirmed_at) log(o, "confirmed"); if (r.payment_status && r.payment_status !== o.payment_status) log(o, r.payment_status); if (r.status && r.status !== o.status) log(o, r.status);
+      Object.assign(o, r); if (r.payment_status === "paid") o.paid_at = at(0); if (r.status === "delivered") { o.delivery_date = dayAt(now); o.delivered_at = at(0); } if (!o.due_on && released(o)) o.due_on = dayAt(now + D.settings[0].supply_days * 864e5); return o;
+    };
+    const add = (id, name, cust, f, area, pay, paid, status, h, lines, x = {}) => {
       const items = lines.map(([p, u], i) => ({ id: id * 10 + i, order_id: id, product_id: p, name: P.find(x => x[0] === p)[1], units: u, unit_price: 30, line_total: 30 * u }));
       const sub = items.reduce((s, x) => s + x.line_total, 0), fee = f === "delivery" ? 25 : 0;
-      D.orders.push({ id, customer_id: cust, name, phone: "050000000" + (id % 10), fulfilment: f, area_id: area ? 2 : null, area_name: area, address: area ? "عنوان تجريبي" : "", notes: "", payment_method: pay, payment_status: paid, status, subtotal: sub, delivery_fee: fee, total: sub + fee, delivery_date: null, created_at: at(h), discount: 0, promotions: [], order_items: items });
+      const o = { id, customer_id: cust, name, phone: cust ? "0500000020" : "050000000" + (id % 10), phone_key: cust ? "0500000020" : "050000000" + (id % 10), lat: null, lng: null, fulfilment: f, area_id: area ? 2 : null, area_name: area, address: area ? "عنوان تجريبي" : "", notes: "", payment_method: pay, payment_status: paid, status, subtotal: sub, delivery_fee: fee, total: sub + fee, delivery_date: status === "delivered" ? dayAt(now) : null, created_at: at(h), confirmed_at: null, paid_at: null, due_on: null, cancel_reason: "", log: [{ s: "new", at: at(h) }], discount: 0, promotions: [], order_items: items, ...x };
+      if (!o.due_on && released(o)) o.due_on = dayAt(now + (168 - h) * 36e5); if (status !== "new") log(o, status, at(h / 2)); if (status === "delivered") o.delivered_at = o.paid_at = at(0); D.orders.push(o);
     };
-    add(1004, "زبون تجريبي 1", null, "delivery", "كابول", "online", "unpaid", "new", .5, [["balls", 3]]);
-    add(1003, "محل تجريبي أ", "c1", "delivery", "كابول", "cash", "unpaid", "new", 3, [["balls", 24], ["white", 12]]);
-    add(1002, "زبون تجريبي 2", null, "pickup", "", "online", "paid", "preparing", 6, [["special", 2], ["brown", 1]]);
-    add(1001, "زبون تجريبي 3", null, "delivery", "كابول", "online", "paid", "out", 20, [["brown", 14]]);
+    const yes = { confirmed_at: at(10) };
+    if (small) {
+    add(1012, "زبون تجريبي 1", null, "delivery", "كابول", "whatsapp", "unpaid", "new", .5, [["balls", 3]]);
+    add(1011, "زبون تجريبي 2", null, "pickup", "", "whatsapp", "unpaid", "new", 2, [["special", 2], ["brown", 1]]);
+    add(1010, "زبون تجريبي 3", null, "delivery", "كابول", "online", "unpaid", "new", 3, [["white", 2]]);
+    add(1009, "محل تجريبي أ", "c1", "delivery", "كابول", "cash", "unpaid", "new", 5, [["balls", 24], ["white", 12]]);
+    add(1008, "زبون تجريبي 4", null, "delivery", "كابول", "whatsapp", "unpaid", "new", 26, [["brown", 14]], yes);
+    add(1007, "زبون تجريبي 5", null, "pickup", "", "whatsapp", "unpaid", "new", 130, [["special", 4]], yes);
+    add(1006, "محل تجريبي أ", "c1", "delivery", "طمرة", "cash", "unpaid", "ready", 200, [["balls", 36]]);
+    add(1005, "زبون تجريبي 6", null, "pickup", "", "whatsapp", "unpaid", "ready", 40, [["white", 3]], yes);
+    add(1004, "زبون تجريبي 7", null, "delivery", "كابول", "whatsapp", "unpaid", "out", 60, [["balls", 5]], { ...yes, lat: 32.87, lng: 35.21 });
+    add(1003, "زبون تجريبي 8", null, "delivery", "كابول", "whatsapp", "paid", "delivered", 70, [["brown", 2]], yes);
+    add(1002, "زبون تجريبي 9", null, "delivery", "كابول", "whatsapp", "paid", "cancelled", 80, [["special", 6]], { ...yes, cancel_reason: "المنتج غير متوفر" });
+    }
+    const dayCash = d => {
+      const x = D.orders.filter(o => o.payment_method !== "online" && o.delivered_at && dayAt(o.delivered_at) === d && (!o.paid_at || o.paid_at >= o.delivered_at)), sum = l => l.reduce((s, o) => s + o.total, 0), got = o => o.payment_status === "paid";
+      return { day: d, expected: sum(x), collected: sum(x.filter(got)), prepaid: 0, orders: x.map(o => ({ id: o.id, name: o.name, total: o.total, collected: got(o), late: false })).sort((a, b) => a.collected - b.collected), closing: D.day_closings.find(c => c.day === d) || null };
+    };
+    if (!small) demoFill(D, { now, at, dayAt, dayCash });
+    const sale = o => o.status !== "cancelled" && released(o), sumT = l => l.reduce((s, o) => s + o.total, 0), group = (l, k) => { const m = new Map(); l.forEach(x => m.set(k(x), [...(m.get(k(x)) || []), x])); return [...m]; };
+    const report = (from, to) => {
+      const o = D.orders.filter(o => dayAt(o.created_at) >= from && dayAt(o.created_at) <= to), s = o.filter(sale), it = s.flatMap(o => o.order_items);
+      return { from, to, orders: s.length, total: sumT(s), delivery: s.reduce((t, o) => t + o.delivery_fee, 0), discount: s.reduce((t, o) => t + (o.discount || 0), 0), units: it.reduce((t, i) => t + i.units, 0), cancelled: o.filter(o => o.status === "cancelled").length, waiting: o.filter(o => !sale(o) && o.status !== "cancelled").length, debt: sumT(s.filter(o => o.status === "delivered" && o.payment_status === "unpaid")),
+        days: group(s, o => dayAt(o.created_at)).map(([day, l]) => ({ day, total: sumT(l), orders: l.length })).sort((a, b) => a.day < b.day ? -1 : 1), kinds: group(s, o => !!o.customer_id).map(([business, l]) => ({ business, total: sumT(l), orders: l.length })), areas: group(s, o => o.area_name).map(([name, l]) => ({ name, total: sumT(l), orders: l.length })).sort((a, b) => b.total - a.total), products: group(it, i => i.name).map(([name, l]) => ({ name, units: l.reduce((t, i) => t + i.units, 0), total: l.reduce((t, i) => t + i.line_total, 0) })).sort((a, b) => b.total - a.total) };
+    };
+    const contactRows = q => { const d = q.replace(/\D/g, ""); return group(D.orders, o => o.phone_key).map(([phone, l]) => { const x = D.contacts.find(c => c.phone === phone), s = l.filter(sale), last = l.reduce((a, b) => a.id > b.id ? a : b); return { phone, name: last.name, shop: D.customers.find(c => c.id === last.customer_id)?.business_name || "", orders: s.length, total: sumT(s), debt: sumT(s.filter(o => o.status === "delivered" && o.payment_status === "unpaid")), cancelled: l.filter(o => o.status === "cancelled").length, last: last.created_at, note: x?.note || "", blocked: !!x?.blocked }; }).filter(c => !q || [c.name, c.shop, c.note].join(" ").includes(q) || d.length > 2 && c.phone.includes(d)).sort((a, b) => a.last < b.last ? 1 : -1); };
     let n = 5000; const c = x => JSON.parse(JSON.stringify(x));
     return {
-      demo: true, session: async () => ({ role: "admin", email: "" }), login: async () => {}, logout: async () => {},
-      list: async t => c(D[t]),
+      demo: true, session: async () => ({ role: driver ? "driver" : "admin", email: "" }), login: async () => {}, logout: async () => {},
+      list: async t => c(driver ? D[t].filter(o => o.fulfilment === "delivery" && (o.status === "out" || o.status === "delivered" && o.delivery_date === dayAt(now))) : D[t]),
+      salesReport: async (a, b) => c(report(a, b)), contacts: async q => c(contactRows(q)), contactOrders: async p => c(D.orders.filter(o => o.phone_key === p).sort((a, b) => b.id - a.id).map(o => ({ ...o, items: o.order_items }))),
+      saveContact: async r => { const x = D.contacts.find(x => x.phone === r.phone); if (x) Object.assign(x, r); else D.contacts.push({ note: "", blocked: false, ...r }); }, backup: async () => c(D),
       insert: async (t, r) => { const x = { id: ++n, created_at: at(0), ...r }; D[t].push(x); return c(x); },
-      update: async (t, id, r) => c(Object.assign(D[t].find(x => x.id === id), r)),
+      update: async (t, id, r) => { const x = D[t].find(x => x.id === id); return c(t === "orders" ? move(x, c(r)) : Object.assign(x, r)); },
+      updateMany: async (ids, r) => { ids.forEach(id => move(D.orders.find(x => x.id === id), c(r))); },
       remove: async (t, id) => { D[t] = D[t].filter(x => x.id !== id); },
       saveTiers: async (p, a, l) => { D.price_tiers = [...D.price_tiers.filter(t => t.product_id !== p || t.audience !== a), ...l.map(t => ({ id: ++n, product_id: p, audience: a, min_units: t.from, unit_price: t.price }))]; },
       savePromotion: async r => { const old = D.promotions.find(x => x.id === r.id); if (old) Object.assign(old, c(r)); else D.promotions.push({ ...c(r), id: ++n }); },
       quote: async (items, cust, all) => ({ private: demoQuote(D, items, false, null, all), business: demoQuote(D, items, true, cust, all) }),
-      delivered: async (id, cash) => { const o = D.orders.find(x => x.id === id); o.status = "delivered"; if (cash && o.payment_method === "cash") o.payment_status = "paid"; },
+      delivered: async (id, cash) => { move(D.orders.find(x => x.id === id), { status: "delivered", ...(cash ? { payment_status: "paid" } : {}) }); },
+      setPassword: async () => true, dayCash: async d => c(dayCash(d)),
+      closeDay: async (d, counted, note) => { const row = { day: d, expected: dayCash(d).expected, counted, note, closed_at: at(0) }; D.day_closings = [row, ...D.day_closings.filter(x => x.day !== d)]; return c(dayCash(d)); },
       upload: async f => URL.createObjectURL(f)
     };
   }
-  window.openData = isDemo => isDemo ? demo() : live();
+  window.openData = (isDemo, driver, small) => isDemo ? demo(driver, small) : live();
 })();
